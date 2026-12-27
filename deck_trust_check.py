@@ -291,6 +291,7 @@ def scan_collection_sqlite(where, data, findings):
     except Exception:
         return False
     scanned = False
+    incomplete = False
     try:
         if "notes" in tables:
             rows = con.execute("SELECT flds FROM notes LIMIT 200000").fetchall()
@@ -299,21 +300,40 @@ def scan_collection_sqlite(where, data, findings):
                        context="note-field")
             scanned = True
         if "col" in tables:
-            row = con.execute("SELECT models FROM col LIMIT 1").fetchone()
-            if row and row[0]:
-                models = json.loads(row[0])
-                tmpl, css = [], []
-                for m in models.values():
-                    css.append(m.get("css", ""))
-                    for t in m.get("tmpls", []):
-                        tmpl += [t.get("qfmt", ""), t.get("afmt", "")]
-                scan_bytes(f"{where}:card-templates",
-                           "\n".join(tmpl).encode("utf-8", "replace"),
-                           findings, context="template")
-                scan_bytes(f"{where}:card-css",
-                           "\n".join(css).encode("utf-8", "replace"),
-                           findings, context="template")
-                scanned = True
+            try:
+                cur = con.execute("SELECT * FROM col LIMIT 1")
+                row = cur.fetchone()
+                if row:
+                    for col_name, value in zip(
+                            (d[0] for d in cur.description), row):
+                        if not isinstance(value, str) or not value:
+                            continue
+                        if col_name != "models":
+                            # decks/dconf/conf/... can carry HTML (e.g. a
+                            # deck description); scan them too, or a payload
+                            # there reads as "no indicators" unread.
+                            scan_bytes(f"{where}:col.{col_name}",
+                                       value.encode("utf-8", "replace"),
+                                       findings, context="content")
+                            scanned = True
+                            continue
+                        models = json.loads(value)
+                        tmpl, css = [], []
+                        for m in models.values():
+                            css.append(m.get("css", ""))
+                            for t in m.get("tmpls", []):
+                                tmpl += [t.get("qfmt", ""), t.get("afmt", "")]
+                        scan_bytes(f"{where}:card-templates",
+                                   "\n".join(tmpl).encode("utf-8", "replace"),
+                                   findings, context="template")
+                        scan_bytes(f"{where}:card-css",
+                                   "\n".join(css).encode("utf-8", "replace"),
+                                   findings, context="template")
+                        scanned = True
+            except Exception:
+                # Unparseable models etc.: structured scan is partial, so
+                # the caller must raw-scan the DB instead of trusting it.
+                incomplete = True
         # Schema-18: templates/notetypes carry protobuf config blobs.
         for table in ("templates", "notetypes"):
             if table in tables:
@@ -330,10 +350,10 @@ def scan_collection_sqlite(where, data, findings):
                                    context="template")
                         scanned = True
     except Exception:
-        return scanned
+        return False  # partial structured scan: caller raw-scans instead
     finally:
         con.close()
-    return scanned
+    return scanned and not incomplete
 
 
 def check(path):
@@ -382,9 +402,15 @@ def check(path):
                              "count": 1, "sample": f"{info.file_size}/{info.compress_size}",
                              "guidance": "Tiny file expanding hugely."})
         if info.file_size > MAX_ENTRY_BYTES:
-            findings.append({"severity": "low", "where": name,
-                             "indicator": "entry too large to scan, skipped",
-                             "count": 1, "sample": str(info.file_size), "guidance": ""})
+            # Unscanned content is medium, like zstd/unreadable entries:
+            # "low" here let an unread entry yield minor-indicators-only
+            # and CLI exit 0, i.e. near-clean for content never read.
+            findings.append({"severity": "medium", "where": name,
+                             "indicator": "content NOT scanned (entry too large, skipped)",
+                             "count": 1, "sample": str(info.file_size),
+                             "guidance": "This entry was not read at all; "
+                                         "inspect it separately or split the deck "
+                                         "and re-check before importing."})
             unscanned.append(name)
             continue
         try:

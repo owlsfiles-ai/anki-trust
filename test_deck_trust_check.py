@@ -2,6 +2,8 @@
 """Light tests on synthetic packages built here — no real decks, no network.
 Covers legacy layout, modern zstd layout, template-vs-field calibration,
 obfuscation, and crafted filenames."""
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -10,6 +12,7 @@ import subprocess
 import tempfile
 import zipfile
 
+import deck_trust_check
 from deck_trust_check import check, render_text
 
 PASSED = []
@@ -20,14 +23,16 @@ def scenario(name, fn):
     PASSED.append(name)
 
 
-def make_db(notes_flds, models=None):
+def make_db(notes_flds, models=None, decks=None, models_raw=None):
     with tempfile.NamedTemporaryFile(suffix=".anki21", delete=False) as tmp:
         db_path = tmp.name
     con = sqlite3.connect(db_path)
     con.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, flds TEXT)")
-    con.execute("CREATE TABLE col (models TEXT)")
+    con.execute("CREATE TABLE col (models TEXT, decks TEXT)")
     con.executemany("INSERT INTO notes (flds) VALUES (?)", [(f,) for f in notes_flds])
-    con.execute("INSERT INTO col VALUES (?)", [json.dumps(models or {})])
+    con.execute("INSERT INTO col VALUES (?, ?)",
+                [models_raw if models_raw is not None else json.dumps(models or {}),
+                 json.dumps(decks or {})])
     con.commit()
     con.close()
     with open(db_path, "rb") as fh:
@@ -206,6 +211,59 @@ def main():
                 fh.write(b"not a zip")
             assert check(p)["verdict"] == "unreadable"
         scenario("unreadable file", junk)
+
+        def partial_structured_scan_never_clean():
+            # Regression: notes scanned OK but col.models unparseable used to
+            # suppress the raw-byte fallback, so payload in the DB outside
+            # note fields was reported "no indicators" without being read.
+            p = os.path.join(td, "badmodels.apkg")
+            with zipfile.ZipFile(p, "w") as zf:
+                zf.writestr("collection.anki21", make_db(
+                    ["q\x1fa"],
+                    models_raw="{bad <script>pycmd('x')</script>"))
+            r = check(p)
+            assert not r["verdict"].startswith("no-indicators"), r
+            assert "Anki JS bridge call (pycmd/bridgeCommand)" in indicators(r), r
+            # Same class: payload only in col.decks (deck description),
+            # models valid and notes clean, must not read as clean either.
+            p = os.path.join(td, "deckdesc.apkg")
+            with zipfile.ZipFile(p, "w") as zf:
+                zf.writestr("collection.anki21", make_db(
+                    ["q\x1fa"],
+                    decks={"1": {"name": "d",
+                                 "desc": '<iframe src="evil"></iframe>'}}))
+            r = check(p)
+            assert not r["verdict"].startswith("no-indicators"), r
+            assert "iframe tag" in indicators(r), r
+        scenario("partial structured scan never reported clean",
+                 partial_structured_scan_never_clean)
+
+        def oversized_entry_never_minor():
+            # Regression: an entry over MAX_ENTRY_BYTES was skipped with
+            # severity "low" only, so a deck whose sole finding was an
+            # UNSCANNED entry got verdict "minor-indicators-only" and CLI
+            # exit 0 -- unlike zstd/unreadable unscanned content (medium).
+            # Patch the cap down instead of building a real 64MB entry;
+            # the branch taken is identical. Payload inside proves the
+            # bytes really were not read (no iframe finding may appear).
+            p = os.path.join(td, "oversized.apkg")
+            blob = b'<iframe src="evil"></iframe>' + b"x" * 4096
+            make_apkg(p, ["q\x1fa"], {"0": "lecture.mp4"}, {"0": blob})
+            old_cap = deck_trust_check.MAX_ENTRY_BYTES
+            deck_trust_check.MAX_ENTRY_BYTES = 1024
+            try:
+                r = check(p)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    cli_exit = deck_trust_check.main(["deck_trust_check.py", p])
+            finally:
+                deck_trust_check.MAX_ENTRY_BYTES = old_cap
+            assert "0" in r["unscanned_entries"], r
+            assert "iframe tag" not in indicators(r), r  # truly not read
+            assert r["verdict"] == "review-before-import", r
+            assert r["summary"]["medium"] >= 1, r
+            assert cli_exit == 1, cli_exit
+        scenario("oversized unscanned entry never minor/exit-0",
+                 oversized_entry_never_minor)
 
     print(f"test_deck_trust_check.py: {len(PASSED)}/{len(PASSED)} scenarios passed")
     for name in PASSED:
