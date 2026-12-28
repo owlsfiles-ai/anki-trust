@@ -41,6 +41,20 @@ def make_db(notes_flds, models=None, decks=None, models_raw=None):
     return data
 
 
+def make_db_from(setup):
+    """DB bytes from a setup(con) callback, for schemas make_db can't express."""
+    with tempfile.NamedTemporaryFile(suffix=".anki21", delete=False) as tmp:
+        db_path = tmp.name
+    con = sqlite3.connect(db_path)
+    setup(con)
+    con.commit()
+    con.close()
+    with open(db_path, "rb") as fh:
+        data = fh.read()
+    os.unlink(db_path)
+    return data
+
+
 def make_apkg(path, notes_flds, media_map, media_blobs, models=None):
     with zipfile.ZipFile(path, "w") as zf:
         zf.writestr("collection.anki21", make_db(notes_flds, models))
@@ -264,6 +278,110 @@ def main():
             assert cli_exit == 1, cli_exit
         scenario("oversized unscanned entry never minor/exit-0",
                  oversized_entry_never_minor)
+
+        def scan_limits_never_silent():
+            # Regression: the structured SQLite scan capped its reads
+            # (notes LIMIT 200000, templates/notetypes LIMIT 10000,
+            # col LIMIT 1) with no disclosure, so a payload past a cap
+            # yielded "no-indicators-found" and CLI exit 0 for content
+            # never read -- the same false-clean class as the oversized
+            # entry. Patch the caps down instead of building 200k notes;
+            # the branch taken is identical. Payload past each cap proves
+            # those rows really were not read (no iframe finding), yet
+            # the verdict must be review-before-import / exit 1 with a
+            # medium finding naming what was truncated. Exactly at a
+            # cap, a clean deck must stay clean.
+            payload = '<iframe src="evil"></iframe>'
+            caps = {"MAX_NOTES_SCANNED": 3, "MAX_TABLE_ROWS_SCANNED": 2}
+            saved = {k: getattr(deck_trust_check, k, None) for k in caps}
+            for k, v in caps.items():
+                setattr(deck_trust_check, k, v)
+
+            def run(name, setup):
+                p = os.path.join(td, name)
+                with zipfile.ZipFile(p, "w") as zf:
+                    zf.writestr("collection.anki21", make_db_from(setup))
+                    zf.writestr("media", "{}")
+                return p, check(p)
+
+            def assert_truncated(name, setup, table):
+                p, r = run(name, setup)
+                assert "iframe tag" not in indicators(r), r  # truly not read
+                assert r["verdict"] == "review-before-import", r
+                assert r["summary"]["medium"] >= 1, r
+                assert any("NOT scanned" in f["indicator"]
+                           and table in f["indicator"] + f["where"]
+                           for f in r["findings"]), r
+                with contextlib.redirect_stdout(io.StringIO()):
+                    assert deck_trust_check.main(
+                        ["deck_trust_check.py", p]) == 1
+
+            def notes_setup(n_clean, extra=None):
+                def setup(con):
+                    con.execute("CREATE TABLE notes "
+                                "(id INTEGER PRIMARY KEY, flds TEXT)")
+                    con.execute("CREATE TABLE col (models TEXT, decks TEXT)")
+                    rows = [("q\x1fa",)] * n_clean
+                    if extra:
+                        rows.append((extra,))
+                    con.executemany("INSERT INTO notes (flds) VALUES (?)", rows)
+                    con.execute("INSERT INTO col VALUES ('{}', '{}')")
+                return setup
+
+            def col_setup(second_row):
+                def setup(con):
+                    con.execute("CREATE TABLE notes "
+                                "(id INTEGER PRIMARY KEY, flds TEXT)")
+                    con.execute("CREATE TABLE col (models TEXT, decks TEXT)")
+                    con.execute("INSERT INTO notes (flds) VALUES ('q\x1fa')")
+                    con.execute("INSERT INTO col VALUES ('{}', '{}')")
+                    if second_row:
+                        con.execute(
+                            "INSERT INTO col VALUES ('{}', ?)",
+                            (json.dumps({"1": {"desc": payload}}),))
+                return setup
+
+            def table_setup(table, n_clean, extra=None):
+                def setup(con):
+                    con.execute("CREATE TABLE notes "
+                                "(id INTEGER PRIMARY KEY, flds TEXT)")
+                    con.execute("INSERT INTO notes (flds) VALUES ('q\x1fa')")
+                    con.execute(f"CREATE TABLE {table} "
+                                "(id INTEGER PRIMARY KEY, config BLOB)")
+                    rows = [(b"clean",)] * n_clean
+                    if extra:
+                        rows.append((extra,))
+                    con.executemany(
+                        f"INSERT INTO {table} (config) VALUES (?)", rows)
+                return setup
+
+            try:
+                # col first: its cap (1 row) needs no patching, so this
+                # fails on the unfixed code with a clean verdict.
+                assert_truncated("col_over.apkg", col_setup(True), "col")
+                assert_truncated("notes_over.apkg",
+                                 notes_setup(3, f"q\x1f{payload}"), "notes")
+                for table in ("templates", "notetypes"):
+                    assert_truncated(f"{table}_over.apkg",
+                                     table_setup(table, 2, payload.encode()),
+                                     table)
+                # Exactly at each cap: clean stays clean, no disclosure.
+                for name, setup in [
+                        ("notes_at.apkg", notes_setup(3)),
+                        ("col_at.apkg", col_setup(False)),
+                        ("templates_at.apkg", table_setup("templates", 2)),
+                        ("notetypes_at.apkg", table_setup("notetypes", 2))]:
+                    _, r = run(name, setup)
+                    assert r["verdict"].startswith("no-indicators"), r
+                    assert r["findings"] == [], r
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        delattr(deck_trust_check, k)
+                    else:
+                        setattr(deck_trust_check, k, v)
+        scenario("silent scan limits never clean/minor/exit-0",
+                 scan_limits_never_silent)
 
     print(f"test_deck_trust_check.py: {len(PASSED)}/{len(PASSED)} scenarios passed")
     for name in PASSED:

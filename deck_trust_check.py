@@ -41,6 +41,9 @@ MAX_ENTRIES = 20000
 MAX_ENTRY_BYTES = 64 * 1024 * 1024       # per-entry cap for scanning
 MAX_TOTAL_BYTES = 256 * 1024 * 1024      # total uncompressed cap
 MAX_RATIO = 100                          # zip-bomb heuristic
+MAX_NOTES_SCANNED = 200000               # structured-scan row caps; rows
+MAX_TABLE_ROWS_SCANNED = 10000           # past a cap are disclosed as NOT
+MAX_COL_ROWS_SCANNED = 1                 # scanned, never silently skipped
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 
 # (severity, label, regex, plain-language guidance)
@@ -280,6 +283,24 @@ def protobuf_media_names(data):
             if b"." in s]
 
 
+def _record_truncation(pending, where, table, total, cap):
+    """Queue a medium NOT-scanned finding if a row cap truncated a table.
+
+    Medium, like oversized/zstd/unreadable unscanned content: a silent cap
+    let a payload past the limit yield "no-indicators-found" and CLI
+    exit 0 for rows never read. Queued, not appended, so the caller can
+    drop it when the raw-byte fallback ends up scanning everything."""
+    if total > cap:
+        pending.append({
+            "severity": "medium", "where": f"{where}:{table}",
+            "indicator": f"content NOT scanned ({table} truncated at "
+                         f"{cap} of {total} rows)",
+            "count": total - cap, "sample": "",
+            "guidance": "Rows past the scan cap were not read at all; "
+                        "inspect the deck separately or split it and "
+                        "re-check before importing."})
+
+
 def scan_collection_sqlite(where, data, findings):
     """Attribute findings to note fields vs templates when the DB parses.
     Returns True if structured scan happened (caller skips raw byte scan)."""
@@ -292,16 +313,23 @@ def scan_collection_sqlite(where, data, findings):
         return False
     scanned = False
     incomplete = False
+    truncated = []
     try:
         if "notes" in tables:
-            rows = con.execute("SELECT flds FROM notes LIMIT 200000").fetchall()
+            rows = con.execute("SELECT flds FROM notes LIMIT ?",
+                               (MAX_NOTES_SCANNED,)).fetchall()
+            _record_truncation(
+                truncated, where, "notes",
+                con.execute("SELECT COUNT(*) FROM notes").fetchone()[0],
+                MAX_NOTES_SCANNED)
             blob = "\x1f".join(r[0] or "" for r in rows).encode("utf-8", "replace")
             scan_bytes(f"{where}:note-fields({len(rows)} notes)", blob, findings,
                        context="note-field")
             scanned = True
         if "col" in tables:
             try:
-                cur = con.execute("SELECT * FROM col LIMIT 1")
+                cur = con.execute("SELECT * FROM col LIMIT ?",
+                                  (MAX_COL_ROWS_SCANNED,))
                 row = cur.fetchone()
                 if row:
                     for col_name, value in zip(
@@ -330,6 +358,12 @@ def scan_collection_sqlite(where, data, findings):
                                    "\n".join(css).encode("utf-8", "replace"),
                                    findings, context="template")
                         scanned = True
+                # After the parse above, so a failure that forces the
+                # raw-byte fallback does not also claim truncation.
+                _record_truncation(
+                    truncated, where, "col",
+                    con.execute("SELECT COUNT(*) FROM col").fetchone()[0],
+                    MAX_COL_ROWS_SCANNED)
             except Exception:
                 # Unparseable models etc.: structured scan is partial, so
                 # the caller must raw-scan the DB instead of trusting it.
@@ -337,11 +371,16 @@ def scan_collection_sqlite(where, data, findings):
         # Schema-18: templates/notetypes carry protobuf config blobs.
         for table in ("templates", "notetypes"):
             if table in tables:
+                _record_truncation(
+                    truncated, where, table,
+                    con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0],
+                    MAX_TABLE_ROWS_SCANNED)
                 cols = [r[1] for r in con.execute(f"PRAGMA table_info({table})")]
                 for col in cols:
                     try:
                         vals = con.execute(
-                            f"SELECT {col} FROM {table} LIMIT 10000").fetchall()
+                            f"SELECT {col} FROM {table} LIMIT ?",
+                            (MAX_TABLE_ROWS_SCANNED,)).fetchall()
                     except Exception:
                         continue
                     blob = b"\n".join(v[0] for v in vals if isinstance(v[0], bytes))
@@ -353,6 +392,10 @@ def scan_collection_sqlite(where, data, findings):
         return False  # partial structured scan: caller raw-scans instead
     finally:
         con.close()
+    if scanned and not incomplete:
+        # Structured result will be trusted (no raw fallback), so any
+        # rows a cap skipped must be disclosed, not silently dropped.
+        findings.extend(truncated)
     return scanned and not incomplete
 
 
