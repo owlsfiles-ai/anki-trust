@@ -1,5 +1,14 @@
 # anki-trust — فاحص ثقة حزم Anki
 
+<!-- downloads:start -->
+## ⬇️ التحميل | Download
+
+- [anki-trust-v0.1.0.zip](https://github.com/owlsfiles-ai/anki-trust/releases/download/v0.1.0/anki-trust-v0.1.0.zip)
+- [SHA256SUMS.txt](https://github.com/owlsfiles-ai/anki-trust/releases/download/v0.1.0/SHA256SUMS.txt)
+- [صفحة الإصدارات | All releases](https://github.com/owlsfiles-ai/anki-trust/releases)
+<!-- downloads:end -->
+
+
 Early-warning check for Anki `.apkg` decks from unknown sources, before you
 import them: active code, dangerous links, crafted media filenames — reported
 in plain language so you decide with awareness instead of blind trust or blind
