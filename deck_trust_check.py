@@ -117,7 +117,7 @@ def _zstd_decompress(data, cap=MAX_ENTRY_BYTES):
     """Return decompressed bytes, or None if no decoder / failure / over cap."""
     try:
         from compression import zstd as _z  # Python 3.14+
-        out = _z.decompress(data)
+        out = _z.decompress(data, max_length=cap+1) if hasattr(_z, "decompress") else _z.decompress(data)
         return out if len(out) <= cap else None
     except Exception:
         pass
@@ -167,9 +167,12 @@ def _entity_decoded(data):
 
 def scan_bytes(where, data, findings, context="content"):
     decoded = _entity_decoded(data) if b"&#" in data else None
+    if b"&" in data:
+        named = re.sub(rb"&(colon|NewLine|Tab);", lambda m: {b"colon": b":", b"NewLine": b"\n", b"Tab": b"\t"}[m.group(1)], data, flags=re.I)
+        decoded = named if decoded is None else decoded + b"\n" + named
     for severity, label, rx, guidance in PATTERNS:
         hits = rx.findall(data)
-        if decoded is not None and label.startswith("javascript:"):
+        if decoded is not None and (label.startswith("javascript:") or "event handler" in label):
             alt = rx.findall(decoded)
             if len(alt) > len(hits):
                 hits = alt
@@ -209,10 +212,16 @@ def check_filename(name, findings, where=None):
                          "indicator": "unicode bidi control in filename (spoofing)",
                          "count": 1, "sample": name,
                          "guidance": "Filename visually disguises its real extension."})
-    if re.search(r"[\"'`$;&|<>]", name):
+    if re.search(r"[\"`$;&|<>]", name):
         findings.append({"severity": "medium", "where": where,
                          "indicator": "shell metacharacters in filename", "count": 1,
                          "sample": name, "guidance": "Filename crafted for command execution."})
+    stripped = norm.rstrip(" .")
+    ext = "." + stripped.rsplit(".",1)[-1].lower() if "." in stripped.rsplit("/",1)[-1] else ""
+    if ext in DANGEROUS_EXT and stripped != norm:
+        findings.append({"severity":"high","where":where,"indicator":"dangerous extension hidden by trailing space/dot","count":1,"sample":name,"guidance":"Windows strips trailing spaces/dots, reviving the executable type."})
+    if any(ord(c) < 32 or ord(c) == 127 for c in name):
+        findings.append({"severity":"medium","where":where,"indicator":"control/ANSI character in filename","count":1,"sample":repr(name),"guidance":"Terminal escape in a name can spoof audit output."})
     parts = norm.rsplit(".", 2)
     if len(parts) == 3 and ("." + parts[1].lower()) in DANGEROUS_EXT:
         findings.append({"severity": "medium", "where": where,
@@ -388,6 +397,21 @@ def scan_collection_sqlite(where, data, findings):
                         scan_bytes(f"{where}:{table}.{col}", blob, findings,
                                    context="template")
                         scanned = True
+        for table in sorted(tables - {"notes", "col", "templates", "notetypes"}):
+            _record_truncation(truncated, where, table, con.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0], MAX_TABLE_ROWS_SCANNED)
+            for col in [r[1] for r in con.execute(f'PRAGMA table_info("{table}")')]:
+                try: vals = con.execute(f'SELECT "{col}" FROM "{table}" LIMIT ?', (MAX_TABLE_ROWS_SCANNED,)).fetchall()
+                except Exception: continue
+                blob = b"\n".join(v[0] if isinstance(v[0], bytes) else str(v[0]).encode() for v in vals if v[0] not in (None, ""))
+                if blob:
+                    scan_bytes(f"{where}:{table}.{col}", blob, findings, context="content"); scanned = True
+        # notes.tags etc: all notes columns except flds already scanned
+        if "notes" in tables:
+            for col in [r[1] for r in con.execute('PRAGMA table_info("notes")') if r[1] != "flds"]:
+                try: vals = con.execute(f'SELECT "{col}" FROM notes LIMIT ?', (MAX_NOTES_SCANNED,)).fetchall()
+                except Exception: continue
+                blob = b"\n".join(v[0] if isinstance(v[0], bytes) else str(v[0]).encode() for v in vals if v[0] not in (None, ""))
+                if blob: scan_bytes(f"{where}:notes.{col}", blob, findings, context="note-field")
     except Exception:
         return False  # partial structured scan: caller raw-scans instead
     finally:
@@ -457,7 +481,7 @@ def check(path):
             unscanned.append(name)
             continue
         try:
-            raw = zf.read(name)
+            raw = zf.read(info)  # duplicate names: read this entry, not the last
         except Exception as e:
             findings.append({"severity": "medium", "where": name,
                              "indicator": f"unreadable entry ({type(e).__name__})",
@@ -527,6 +551,8 @@ def check(path):
             "findings": findings}
 
 
+def _clean(x):
+    return "".join(c if c.isprintable() else "?" for c in str(x))
 def render_text(report):
     lines = [f"File: {report['file']}", f"Verdict: {report['verdict']}"]
     if report["verdict"] == "unreadable":
@@ -535,10 +561,10 @@ def render_text(report):
     lines.append(f"Findings: {s['high']} high, {s['medium']} medium, {s['low']} low"
                  f"  (entries: {report['entries']})")
     if report["unscanned_entries"]:
-        lines.append("NOT scanned: " + ", ".join(report["unscanned_entries"]))
+        lines.append("NOT scanned: " + ", ".join(_clean(x) for x in report["unscanned_entries"]))
     for f in report["findings"]:
         lines.append(f"\n[{f['severity'].upper()}] {f['indicator']}  x{f['count']}")
-        lines.append(f"  where: {f['where']}")
+        lines.append(f"  where: {_clean(f['where'])}")
         if f.get("sample"):
             lines.append(f"  sample: {f['sample']!r}")
         if f.get("guidance"):
